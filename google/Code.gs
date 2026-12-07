@@ -75,7 +75,9 @@ function doPost(event) {
     if (input.revision !== state.revision) {
       return json_({ok: false, code: 'conflict', message: 'The Sheet changed since this screen was loaded. Review the latest values before saving again.', state: state});
     }
-    const writes = planChange_(state, change);
+    const writes = change.type === 'correct-start'
+      ? planStartingOdometerCorrection_(book, state, change)
+      : planChange_(state, change);
     writes.push({tab: 'Save receipts', values: [change.id, new Date().toISOString()]});
     Sheets.Spreadsheets.batchUpdate({requests: writes.map(write => sheetRequest_(book, write))}, book.getId());
     // The batch includes its receipt, so retrying after a lost response cannot duplicate it.
@@ -153,7 +155,17 @@ function planChange_(state, change) {
   }
   if (['progress', 'end', 'end-final'].includes(type)) {
     if (!active || active.day !== day || active.id !== change.shiftId) fail_('Refresh to find the active shift.');
-    if (miles < active.to || time < active.last) fail_('The odometer and time must be at least as recent as the last saved checkpoint.');
+    const entryErrors = [];
+    if (miles < active.to) {
+      entryErrors.push('The entered odometer (' + miles + ' mi) is below the last saved reading (' + active.to + ' mi). Check the full odometer reading.');
+    }
+    if (time < active.last) {
+      const format = "MMM d, yyyy 'at' h:mm:ss a z";
+      const entered = Utilities.formatDate(new Date(time), TIME_ZONE, format);
+      const saved = Utilities.formatDate(new Date(active.last), TIME_ZONE, format);
+      entryErrors.push('The entered time (' + entered + ') is earlier than the last saved time (' + saved + ').');
+    }
+    if (entryErrors.length) fail_(entryErrors.join(' '));
     const {start, from, cost, gas, mpg, maintenance, depreciation, row} = active;
     writes.push({tab: 'Shifts', row: row, values: [active.id, day, start, from, time, miles, type === 'progress' ? 'active' : 'ended', cost, gas, mpg, maintenance, depreciation]});
     if (type === 'progress') writes.push({tab: 'Checkpoints', values: [active.id, day, time, miles, amount]});
@@ -170,6 +182,21 @@ function planChange_(state, change) {
   return writes;
 }
 
+function planStartingOdometerCorrection_(book, state, change) {
+  const shift = state.shifts.find(item => item.id === change.shiftId && item.day === change.day);
+  if (!shift) fail_('Refresh to find the shift you want to correct.');
+  const miles = number_(change.odo, 'Starting odometer', 0, 9999999);
+  const checkpoints = book.getSheetByName('Checkpoints');
+  const checkpointCount = checkpoints.getLastRow() - 1;
+  const hasCheckpoint = checkpointCount > 0 && !!checkpoints.getRange(2, 1, checkpointCount, 1)
+    .createTextFinder(shift.id).matchEntireCell(true).findNext();
+  const startOnly = shift.status === 'active' && shift.start === shift.last && shift.from === shift.to && !hasCheckpoint;
+  if (!startOnly && miles > shift.to) {
+    fail_('The starting odometer must be at or below the last saved reading (' + shift.to + ' mi).');
+  }
+  return [{tab: 'Shifts', row: shift.row, column: 3, values: startOnly ? [miles, shift.last, miles] : [miles]}];
+}
+
 function sheetRequest_(book, write) {
   const sheetId = book.getSheetByName(write.tab).getSheetId();
   const values = write.values.map(value => {
@@ -178,7 +205,7 @@ function sheetRequest_(book, write) {
   });
   const rows = [{values: values}];
   if (!write.row) return {appendCells: {sheetId: sheetId, rows: rows, fields: 'userEnteredValue'}};
-  return {updateCells: {start: {sheetId: sheetId, rowIndex: write.row - 1, columnIndex: 0}, rows: rows, fields: 'userEnteredValue'}};
+  return {updateCells: {start: {sheetId: sheetId, rowIndex: write.row - 1, columnIndex: write.column ?? 0}, rows: rows, fields: 'userEnteredValue'}};
 }
 
 function alreadySaved_(book, id) {

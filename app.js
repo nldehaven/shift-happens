@@ -85,8 +85,9 @@ async function load({retry = false} = {}) {
         throw new Error(response.message);
       }
       confirmed = true;
-      setLocal(PENDING, null);
-      pending = null;
+      const deferred = pending.afterCorrection;
+      pending = deferred ? {...deferred, message: 'Starting odometer corrected. Review and save your original entry.'} : null;
+      setLocal(PENDING, pending);
       if (response.state) state = response.state;
       banner = 'Saved to Google Sheets';
     }
@@ -125,10 +126,15 @@ function render() {
     return;
   }
 
+  const blockedShift = pending?.blocked && ['progress', 'end', 'end-final'].includes(pending.change.type)
+    ? state?.shifts.find(shift => shift.id === pending.change.shiftId && shift.status === 'active') : null;
   const pendingCard = pending ? `<section class="panel pending">
-    <h2>Save awaiting confirmation</h2>
+    <h2>${pending.blocked ? 'Entry needs review' : 'Save awaiting confirmation'}</h2>
     <p>${escape(pending.blocked ? pending.message : 'This entry is queued on this phone. Keep this page open until the Sheet confirms it, or reopen the app to retry.')}</p>
-    ${pending.blocked ? '<button type="button" data-do="review" class="secondary">Review entry</button>' : '<button type="button" data-do="retry" class="secondary">Retry save</button>'}
+    <div class="actions">
+      ${pending.blocked ? button('review', 'Review entry') : button('retry', 'Retry save')}
+      ${blockedShift ? odometerButton(blockedShift) : ''}
+    </div>
   </section>` : '';
   if (!state) {
     app.innerHTML = pendingCard + `<section class="panel"><h1>${busy ? 'Connecting…' : 'Google Sheets connection'}</h1>
@@ -143,6 +149,10 @@ function render() {
 
 function button(action, label, style = 'secondary') {
   return `<button type="button" class="${style}" data-do="${action}">${label}</button>`;
+}
+
+function odometerButton(shift) {
+  return `<button type="button" class="secondary" data-do="correct-start" data-shift="${escape(shift.id)}">Edit starting odometer</button>`;
 }
 
 function metrics(totals) {
@@ -179,24 +189,35 @@ function shiftView() {
     <div class="day-title"><div><h1>${title}</h1>${day === localDay() ? '<p>' + dateLabel(day) + '</p>' : ''}</div><span class="tag">${label}</span></div>
     ${metrics(totals)}
     ${totals.asOf ? '<p class="as-of">Time and miles as of ' + timeLabel(totals.asOf) + '. ' + (totals.entry ? 'Earnings updated at ' + timeLabel(totals.entry.updated) + '.' : 'Add Uber earnings to see your rates.') + '</p>' : ''}
-    ${activeToday ? '<p class="as-of">Active shift started ' + timeLabel(active.start) + ' · ' + money(active.cost) + '/mi estimated vehicle cost</p>' : ''}
+    ${activeToday ? `<p class="as-of">Active shift started ${timeLabel(active.start)} · ${money(active.cost)}/mi estimated vehicle cost</p>
+      <p class="as-of">Starting odometer <strong>${decimal(active.from)} mi</strong></p>
+      ${odometerButton(active)}` : ''}
     <div class="actions">${actions}</div>
+    ${activeToday ? '<p class="hint">Waiting for tips or other Uber earnings? Tap End shift to save your time and miles now. Finalize the day when you’ve checked the total in Uber Driver.</p>' : ''}
     ${selectedDay ? '<button type="button" class="quiet return" data-do="current">Back to current day</button>' : ''}
   </section>
   ${totals.shifts.length ? `<section class="panel"><h2>Shifts</h2><ul class="records">${totals.shifts.map(shift =>
     `<li><span>${timeLabel(shift.start)} – ${shift.status === 'active' ? 'In progress' : timeLabel(shift.last)}</span>
-    <strong>${decimal(shift.to - shift.from)} mi</strong></li>`).join('')}</ul></section>` : ''}
+    <strong>${decimal(shift.to - shift.from)} mi</strong></li>
+    ${shift.status === 'ended' ? `<li><span>Starting odometer <strong>${decimal(shift.from)} mi</strong></span>${odometerButton(shift)}</li>` : ''}`).join('')}</ul></section>` : ''}
   ${otherOpen.length ? `<section class="panel"><h2>Other open days</h2><ul class="records">${otherOpen.map(item =>
     `<li><button type="button" class="row-button" data-day="${item}">${dateLabel(item)} <span>Review</span></button></li>`).join('')}</ul></section>` : ''}`;
 }
 
 function historyView() {
   return `<section class="panel"><h1>History</h1>
+    <p class="hint">Take-home is after estimated vehicle costs and before taxes.</p>
     ${days(state).length ? `<ul class="records">${days(state).map(day => {
       const total = dayTotals(state, day);
-      return `<li><button type="button" class="row-button" data-day="${day}"><span>${dateLabel(day)}
-        <small>${total.entry?.status === 'final' ? 'Finalized' : 'Open'} · ${decimal(total.miles)} mi · ${duration(total.hours)}</small></span>
-        <strong>${money(total.net)}</strong></button></li>`;
+      return `<li><button type="button" class="row-button history-row" data-day="${day}">
+        <span>${dateLabel(day)}
+          <small>${total.entry?.status === 'final' ? 'Finalized' : 'Open'} · ${decimal(total.miles)} mi · ${duration(total.hours)}</small>
+        </span>
+        <span class="history-earnings">
+          <span><small>Uber total</small><strong>${money(total.earned)}</strong></span>
+          <span><small>Take-home</small><strong>${money(total.net)}</strong></span>
+        </span>
+      </button></li>`;
     }).join('')}</ul>` : '<p>Your days will appear after your first save.</p>'}</section>`;
 }
 
@@ -213,6 +234,7 @@ function trendsView() {
 
 const dialogs = {
   start: ['Start shift', 'Start shift'],
+  'correct-start': ['Edit starting odometer', 'Save correction'],
   progress: ['Update progress', 'Save update'],
   end: ['End shift', 'End shift'],
   'end-final': ['End shift & finalize day', 'Finalize day'],
@@ -221,27 +243,35 @@ const dialogs = {
   reopen: ['Reopen day', 'Reopen day'],
 };
 
-function openEditor(type, retry) {
-  if (!state || busy || (pending && !retry)) return;
+function openEditor(type, retry, shiftId) {
+  const target = state?.shifts.find(shift => shift.id === (shiftId || retry?.shiftId));
+  const correctingBlockedEntry = type === 'correct-start' && pending?.blocked && target?.id === pending.change.shiftId;
+  if (!state || busy || (pending && !retry && !correctingBlockedEntry)) return;
+  if (type === 'correct-start' && !target) return;
   const active = state.shifts.find(shift => shift.status === 'active');
-  const day = retry?.day || selectedDay || active?.day || localDay();
+  const day = retry?.day || target?.day || selectedDay || active?.day || localDay();
   const totals = dayTotals(state, day);
-  const takesMiles = ['start', 'progress', 'end', 'end-final'].includes(type);
+  const takesTime = ['start', 'progress', 'end', 'end-final'].includes(type);
+  const takesMiles = takesTime || type === 'correct-start';
   const takesEarnings = ['progress', 'end', 'end-final', 'earnings', 'final'].includes(type);
   const needsEarnings = ['end-final', 'earnings', 'final'].includes(type);
+  const finalizing = type === 'final' || type === 'end-final';
   const time = retry?.time ? inputTime(new Date(retry.time)) :
     type === 'start' && day !== localDay() ? day + 'T12:00:00' : inputTime();
   const earnings = retry?.amount ?? (needsEarnings ? totals.earned : null);
-  editing = {type, day, shiftId: retry?.shiftId || active?.id, revision: state.revision, review: !!retry};
+  editing = {type, day, shiftId: retry?.shiftId || target?.id || active?.id, revision: state.revision,
+    afterCorrection: retry ? pending?.afterCorrection : correctingBlockedEntry ? pending : undefined};
   form.innerHTML = `<h2>${escape(dialogs[type][0])}</h2>
     ${retry ? '<p>The Sheet has changed or rejected this entry. Check the values before sending it as a new save.</p>' : ''}
-    ${takesMiles ? `<label>${type === 'start' ? 'Starting' : type === 'progress' ? 'Current' : 'Ending'} odometer
-      <input name="odo" type="number" inputmode="decimal" min="0" max="9999999" step="0.1" required value="${escape(retry?.odo)}"></label>
-    <label>${type === 'start' ? 'Start time' : type === 'progress' ? 'Checkpoint time' : 'End time'}
+    ${takesMiles ? `<label>${type === 'start' || type === 'correct-start' ? 'Starting' : type === 'progress' ? 'Current' : 'Ending'} odometer
+      <input name="odo" type="number" inputmode="decimal" min="0" max="9999999" step="0.1" required value="${escape(retry?.odo ?? (type === 'correct-start' ? target.from : ''))}"></label>` : ''}
+    ${takesTime ? `<label>${type === 'start' ? 'Start time' : type === 'progress' ? 'Checkpoint time' : 'End time'}
       <input name="time" type="datetime-local" step="1" required value="${escape(time)}"></label>` : ''}
-    ${takesEarnings ? `<label>Uber earnings today${needsEarnings ? '' : ' (optional)'}
+    ${finalizing ? '<p class="hint">Check the day’s total in Uber Driver, including tips and adjustments that have posted. If anything comes in later, you can reopen this day.</p>' : ''}
+    ${type === 'end' ? '<p class="hint">This saves your time and miles and leaves the day open so you can finalize earnings later.</p>' : ''}
+    ${takesEarnings ? `<label>${day === localDay() ? 'Uber earnings today' : 'Uber earnings for ' + dateLabel(day)}${needsEarnings ? '' : ' (optional)'}
       <input name="amount" type="number" inputmode="decimal" min="0" max="999999" step="0.01" ${needsEarnings ? 'required' : ''} value="${escape(earnings)}"></label>
-      <p class="hint">Use the running total in Uber Driver → Earnings. Previously entered earnings are replaced.${totals.earned === null ? '' : ' Last saved ' + money(totals.earned) + '.'}</p>` : ''}
+      <p class="hint">Use the full total for this date in Uber Driver → Earnings. Previously entered earnings are replaced.${totals.earned === null ? '' : ' Last saved ' + money(totals.earned) + '.'}</p>` : ''}
     ${type === 'reopen' ? '<p>You can update the earnings and finalize this day again.</p>' : ''}
     <p id="form-error" class="warning" role="alert"></p>
     <div class="dialog-actions">
@@ -271,14 +301,14 @@ document.addEventListener('submit', event => {
   if (event.target !== form || !editing) return;
   try {
     const change = {id: crypto.randomUUID(), type: editing.type, day: editing.day, shiftId: editing.shiftId};
-    if (data.has('odo')) {
+    if (data.has('odo')) change.odo = data.get('odo');
+    if (data.has('time')) {
       const date = new Date(data.get('time'));
       change.time = date.toISOString();
-      change.odo = data.get('odo');
       if (editing.type === 'start') change.day = localDay(date);
     }
     if (data.has('amount')) change.amount = data.get('amount');
-    const save = {change, revision: editing.revision};
+    const save = {change, revision: editing.revision, afterCorrection: editing.afterCorrection};
     setLocal(PENDING, save);
     pending = save;
     if (editing.type === 'start' && selectedDay) selectedDay = change.day;
@@ -293,7 +323,7 @@ document.addEventListener('click', event => {
   const control = event.target.closest('button');
   if (!control || control.disabled) return;
   if (control === refresh) return void load();
-  const {day, view: nextView, period: nextPeriod, do: action} = control.dataset;
+  const {day, shift, view: nextView, period: nextPeriod, do: action} = control.dataset;
   if (day) { selectedDay = day; view = 'shift'; return render(); }
   if (nextView) { view = nextView; selectedDay = undefined; return render(); }
   if (nextPeriod) { period = nextPeriod; return render(); }
@@ -302,8 +332,8 @@ document.addEventListener('click', event => {
   if (action === 'retry') return void load({retry: true});
   if (action === 'review') return openEditor(pending.change.type, pending.change);
   if (action === 'discard') {
-    setLocal(PENDING, null);
-    pending = null;
+    pending = pending.afterCorrection || null;
+    setLocal(PENDING, pending);
     editor.close();
     return void load();
   }
@@ -313,7 +343,7 @@ document.addEventListener('click', event => {
     warning = '';
     return render();
   }
-  if (Object.hasOwn(dialogs, action)) openEditor(action);
+  if (Object.hasOwn(dialogs, action)) openEditor(action, undefined, shift);
 });
 
 document.addEventListener('visibilitychange', () => {

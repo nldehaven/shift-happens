@@ -1,4 +1,4 @@
-const CACHE = 'shift-happens-shell-v1';
+const CACHE = 'shift-happens-shell-v1.1.1';
 const SHELL = ['./', './index.html', './style.css', './config.js', './app.js', './model.js',
   './manifest.webmanifest', './icon-192.png', './icon-512.png', './apple-touch-icon.png'];
 

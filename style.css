@@ -59,6 +59,13 @@ dd { margin: 0; font-variant-numeric: tabular-nums; font-weight: 650; white-spac
 .records strong { white-space: nowrap; }
 .records small { display: block; margin-top: 4px; font-weight: 450; }
 .row-button { width: 100%; display: flex; justify-content: space-between; align-items: center; gap: 12px; text-align: left; padding: 0 4px; }
+.history-row { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.history-earnings { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.history-earnings small { margin: 0 0 2px; }
+.history-earnings strong { font-variant-numeric: tabular-nums; }
+@media (min-width: 540px) {
+  .history-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+}
 .segments { display: flex; gap: 8px; margin-top: 14px; }
 .segments button { background: #edf1e9; }
 .segments button[aria-pressed="true"] { background: var(--green); color: #fff; }
